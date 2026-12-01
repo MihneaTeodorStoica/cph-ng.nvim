@@ -171,21 +171,24 @@ local function create(src, data, options, remote)
   local s = S.load(root, options)
   S.generated(s, src, src, true)
   local path = T.path(s, src)
-  if uv.fs_lstat(src) or uv.fs_lstat(path) then
-    if remote then return false end
-    S.fail('Source or sidecar already exists: ' .. src)
-  end
+  local source = uv.fs_lstat(src)
+  local sidecar = uv.fs_lstat(path)
+  if not remote and (source or sidecar) then S.fail('Source or sidecar already exists: ' .. src) end
+  if source then need((uv.fs_stat(src) or {}).type == 'file', 'Not a source file: ' .. src) end
+  local snapshot = T.load(s, src)
+  if source and snapshot.raw then return end
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     local name = vim.api.nvim_buf_get_name(b)
     if name ~= '' and vim.bo[b].modified then
       local absolute = S.absolute(name)
       local real = uv.fs_realpath(absolute)
-      need(absolute ~= src and absolute ~= path and (not real or (real ~= S.real(src) and real ~= S.real(path))),
+      need((source or (absolute ~= src and (not real or real ~= S.real(src))))
+        and (snapshot.raw or (absolute ~= path and (not real or real ~= S.real(path)))),
         'A modified buffer already uses ' .. name)
     end
   end
   local body = ''
-  local template = S.template(s, src)
+  local template = not source and S.template(s, src)
   if template then
     local text = S.read(template, true)
     if text then
@@ -200,18 +203,18 @@ local function create(src, data, options, remote)
         memoryLimit = data and data.memoryLimit or 0, url = url })
     else vim.notify('CPH-NG template not found: ' .. template, vim.log.levels.WARN) end
   end
-  local snapshot = T.load(s, src)
-  need(not snapshot.raw, 'Sidecar already exists: ' .. path)
-  T.create_file(src, body)
+  if not source then T.create_file(src, body) end
   local ok, err = pcall(function()
-    if data then
+    if data and not snapshot.raw then
       local changed = {}
       samples(snapshot.problem, data, changed)
       T.save(snapshot, s, snapshot.problem, changed)
     end
   end)
-  if not ok then uv.fs_unlink(src); S.fail(err) end
-  return true
+  if not ok then
+    if not source then uv.fs_unlink(src) end
+    S.fail(err)
+  end
 end
 
 function M.new(src, json, options)
@@ -224,7 +227,7 @@ function M.receive(raw, directory, options)
   local stem = data.name:gsub('[^%w_%-]+', '_'):gsub('^_+', ''):sub(1, 96):gsub('_+$', '')
   if stem == '' then stem = 'problem-' .. T.id():sub(1, 8) end
   local src = S.absolute(stem .. '.cpp', directory)
-  if not create(src, data, options, true) then return 409, 'Source or sidecar already exists: ' .. vim.fs.basename(src) end
+  create(src, data, options, true)
   return 200, vim.fs.basename(src), src, S.object(data.batch) and S.integer(data.batch.size, 2)
 end
 return M
