@@ -13,6 +13,7 @@ vim.pack.add({ "https://github.com/MihneaTeodorStoica/cph-ng.nvim.git" })
 require("cph_ng").setup({
   roots = { "~/Projects/competitive-programming" }, -- optional
   -- user_settings = "~/.config/VSCodium/User/settings.json", -- optional
+  -- companion = { root = "~/Projects/competitive-programming", port = 27121 }, -- optional
 })
 ```
 
@@ -33,6 +34,12 @@ Without `roots`, the nearest ancestor with a `.cph-ng/` directory is the workspa
 
 Panel keys: `a` add, `i` edit input, `e` edit expected output, `d` delete, `x` enable/disable, `Enter` expand, `v` view a full section, `r` run selected, `R` run all, `s` stop, `q` return to source. Save a case editor with `:write` and close it with `:close`. `:setlocal endofline` / `:setlocal noendofline` controls the final newline.
 
+### Competitive Companion
+
+Set `companion.root` to an existing directory inside a CPH-NG workspace. Neovim then keeps a loopback listener on `127.0.0.1:27121` open until exit, even with no C++ file open. Click the [Competitive Companion](https://github.com/jmerle/competitive-companion) toolbar button on a supported problem page to create a template-backed `.cpp` and a native sidecar with the samples. Imports never run code or overwrite existing files.
+
+Single problems open when the current editor is in Normal mode and unmodified. Contest batches are imported one problem per request without switching buffers. Use a different `companion.port` and add it to the browser extension's custom ports if another editor is already listening on 27121. Enable the listener only if you trust local clients to create files in the chosen workspace.
+
 ## Compatibility and limits
 
 - Reads native gzip sidecars from CPH-NG 0.7.8–0.7.13; saves 0.7.13. Linked testcase files are not changed when editing or removing a case. Directory imports link `.in` and `.ans`/`.out` files by relative basename by default.
@@ -46,4 +53,5 @@ The native data format and matching conventions are attributed to [langningchen/
 
 ```sh
 nvim --headless -u NONE -i NONE -n --cmd 'set runtimepath^=.' -l tests/integration.lua
+nvim --headless -u NONE -i NONE -n --cmd 'set runtimepath^=.' -l tests/companion.lua
 ```

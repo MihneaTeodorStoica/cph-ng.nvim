@@ -2,10 +2,9 @@ local S, T = require('cph_ng.settings'), require('cph_ng.store')
 local uv = vim.uv
 local M = {}
 local function need(ok, what) if not ok then S.fail(what) end end
-local function companion(path)
-  local raw = S.read(path)
+local function decode_companion(raw, label)
   local ok, p = pcall(vim.json.decode, raw)
-  need(ok and S.object(p), path .. ': expected one Competitive Companion object')
+  need(ok and S.object(p), label .. ': expected one Competitive Companion object')
   need(p.interactive == nil or p.interactive == false, 'Interactive Companion problems are not supported')
   need(S.string(p.name) and p.name ~= '' and S.string(p.url) and vim.islist(p.tests), 'Invalid Companion name, URL or tests')
   for _, key in ipairs({ 'timeLimit', 'memoryLimit' }) do
@@ -15,6 +14,9 @@ local function companion(path)
     need(S.object(test) and type(test.input) == 'string' and type(test.output) == 'string', 'Invalid Companion test ' .. i)
   end
   return p
+end
+local function companion(path)
+  return decode_companion(S.read(path), path)
 end
 local function samples(p, data, changed)
   if #p.testcaseOrder == 0 then
@@ -162,14 +164,17 @@ function M.run(snapshot, s, path, callback)
   else finish(behavior == 'always') end
 end
 
-function M.new(src, json, options)
+local function create(src, data, options, remote)
   need(S.cxx(src), 'CphNew requires a C++ source path')
   local root = S.root(src, options)
   need(root, 'CphNew path is outside a CPH-NG workspace')
   local s = S.load(root, options)
   S.generated(s, src, src, true)
   local path = T.path(s, src)
-  need(not uv.fs_lstat(src) and not uv.fs_lstat(path), 'Source or sidecar already exists: ' .. src)
+  if uv.fs_lstat(src) or uv.fs_lstat(path) then
+    if remote then return false end
+    S.fail('Source or sidecar already exists: ' .. src)
+  end
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
     local name = vim.api.nvim_buf_get_name(b)
     if name ~= '' and vim.bo[b].modified then
@@ -179,13 +184,20 @@ function M.new(src, json, options)
         'A modified buffer already uses ' .. name)
     end
   end
-  local data, body = json and companion(json), ''
+  local body = ''
   local template = S.template(s, src)
   if template then
     local text = S.read(template, true)
     if text then
-      body = S.expand(text, { title = data and data.name or T.empty(src).name, timeLimit = data and data.timeLimit or 0,
-        memoryLimit = data and data.memoryLimit or 0, url = data and data.url or '' })
+      local title = data and data.name or T.empty(src).name
+      local url = data and data.url or ''
+      if remote then
+        -- Network text is preserved in the sidecar, but cannot terminate a C++ literal or comment in a template.
+        title = title:gsub('[^%w ._%-]', '_')
+        if not url:match('^https?://[%w%._~:/?#@&=+%%%-]+$') then url = '' end
+      end
+      body = S.expand(text, { title = title, timeLimit = data and data.timeLimit or 0,
+        memoryLimit = data and data.memoryLimit or 0, url = url })
     else vim.notify('CPH-NG template not found: ' .. template, vim.log.levels.WARN) end
   end
   local snapshot = T.load(s, src)
@@ -199,5 +211,20 @@ function M.new(src, json, options)
     end
   end)
   if not ok then uv.fs_unlink(src); S.fail(err) end
+  return true
+end
+
+function M.new(src, json, options)
+  create(src, json and companion(json), options)
+end
+
+function M.receive(raw, directory, options)
+  local valid, data = pcall(decode_companion, raw, 'Request')
+  if not valid then return 400, data end
+  local stem = data.name:gsub('[^%w_%-]+', '_'):gsub('^_+', ''):sub(1, 96):gsub('_+$', '')
+  if stem == '' then stem = 'problem-' .. T.id():sub(1, 8) end
+  local src = S.absolute(stem .. '.cpp', directory)
+  if not create(src, data, options, true) then return 409, 'Source or sidecar already exists: ' .. vim.fs.basename(src) end
+  return 200, vim.fs.basename(src), src, S.object(data.batch) and S.integer(data.batch.size, 2)
 end
 return M

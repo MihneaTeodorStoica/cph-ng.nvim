@@ -3,6 +3,7 @@ local R, P = require('cph_ng.runner'), require('cph_ng.sidebar')
 local api = vim.api
 local M = {}
 local options, group, queued, refresh_requested, exiting
+local listener, listen_directory
 local tabs, sources, scratch, mapped = {}, {}, {}, {}
 
 local function validwin(w) return w and api.nvim_win_is_valid(w) end
@@ -292,8 +293,43 @@ action = function(tab, key, target)
   end)
 end
 
+local function configure_companion(config)
+  local setting = config and config.companion
+  if setting and type(setting) ~= 'table' then S.fail('companion must be a table') end
+  local port = setting and (setting.port or 27121)
+  local directory
+  if setting then
+    if not S.string(setting.root) or setting.root == '' or not S.integer(port, 1) or port > 65535 then
+      S.fail('companion requires a workspace root and an optional port from 1 to 65535')
+    end
+    directory = S.absolute(setting.root)
+    local st = vim.uv.fs_stat(directory)
+    if not st or st.type ~= 'directory' or not S.root(directory, options, true) then
+      S.fail('Companion directory is not in a CPH-NG workspace: ' .. directory)
+    end
+  end
+  if listener and listener.port ~= port then listener.close(); listener = nil end
+  listen_directory = directory
+  if not setting then return end
+  if listener then return end
+  local err
+  listener, err = require('cph_ng.companion').listen(port, function(body)
+    local status, message, src, batch = I.receive(body, listen_directory, options)
+    if status ~= 200 then
+      vim.notify('Competitive Companion: ' .. message, vim.log.levels.WARN)
+    elseif not batch and vim.api.nvim_get_mode().mode == 'n' and ordinary(api.nvim_get_current_win())
+      and not vim.bo.modified then
+      local opened = guard(nil, function() vim.cmd.edit({ args = { src } }) end)
+      if not opened then vim.notify('Competitive Companion imported ' .. src) end
+    else vim.notify('Competitive Companion imported ' .. src) end
+    return status, message
+  end)
+  if not listener then S.fail(('Cannot listen for Competitive Companion on 127.0.0.1:%d: %s'):format(port, err)) end
+end
+
 function M.setup(config)
   options = S.options(config or {})
+  guard(nil, function() configure_companion(config) end)
   if group then schedule(true); return end
   group = api.nvim_create_augroup('CphNg', { clear = true })
   P.highlights()
@@ -305,7 +341,11 @@ function M.setup(config)
     if api.nvim_buf_get_name(e.buf) == '' then schedule() end
   end })
   api.nvim_create_autocmd('BufWipeout', { group = group, callback = function(e) scratch[e.buf], mapped[e.buf] = nil, nil end })
-  api.nvim_create_autocmd('VimLeavePre', { group = group, callback = function() exiting = true; R.shutdown() end })
+  api.nvim_create_autocmd('VimLeavePre', { group = group, callback = function()
+    exiting = true
+    if listener then listener.close(); listener = nil end
+    R.shutdown()
+  end })
   local function cmd(name, fn, command_options)
     api.nvim_create_user_command('Cph' .. name, function(args)
       local ctx, tab
