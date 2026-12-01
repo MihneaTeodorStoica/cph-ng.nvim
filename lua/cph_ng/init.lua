@@ -3,7 +3,7 @@ local R, P = require('cph_ng.runner'), require('cph_ng.sidebar')
 local api = vim.api
 local M = {}
 local options, group, queued, refresh_requested, exiting
-local listener, listen_directory
+local listener, listen_directory, cursor_pattern
 local tabs, sources, scratch, mapped = {}, {}, {}, {}
 
 local function validwin(w) return w and api.nvim_win_is_valid(w) end
@@ -293,14 +293,28 @@ action = function(tab, key, target)
   end)
 end
 
+local function open_fetched(src)
+  vim.cmd.edit({ args = { src } })
+  if not cursor_pattern or api.nvim_buf_get_name(0) ~= src then return end
+  local view = vim.fn.winsaveview()
+  api.nvim_win_set_cursor(0, { 1, 0 })
+  local row, col = unpack(vim.fn.searchpos(cursor_pattern, 'cnW'))
+  vim.fn.winrestview(view)
+  if row ~= 0 then api.nvim_win_set_cursor(0, { row, col - 1 }) end
+end
+
 local function configure_companion(config)
   local setting = config and config.companion
   if setting and type(setting) ~= 'table' then S.fail('companion must be a table') end
   local port = setting and (setting.port or 27121)
-  local directory
+  local directory, pattern
   if setting then
     if not S.string(setting.root) or setting.root == '' or not S.integer(port, 1) or port > 65535 then
       S.fail('companion requires a workspace root and an optional port from 1 to 65535')
+    end
+    pattern = setting.cursor_pattern
+    if pattern ~= nil and (not S.string(pattern) or pattern == '' or not pcall(vim.regex, pattern)) then
+      S.fail('companion.cursor_pattern must be a non-empty Vim regex')
     end
     directory = S.absolute(setting.root)
     local st = vim.uv.fs_stat(directory)
@@ -309,7 +323,7 @@ local function configure_companion(config)
     end
   end
   if listener and listener.port ~= port then listener.close(); listener = nil end
-  listen_directory = directory
+  listen_directory, cursor_pattern = directory, pattern
   if not setting then return end
   if listener then return end
   local err
@@ -319,7 +333,7 @@ local function configure_companion(config)
       vim.notify('Competitive Companion: ' .. message, vim.log.levels.WARN)
     elseif not batch and vim.api.nvim_get_mode().mode == 'n' and ordinary(api.nvim_get_current_win())
       and not vim.bo.modified then
-      local opened = guard(nil, function() vim.cmd.edit({ args = { src } }) end)
+      local opened = guard(nil, function() open_fetched(src) end)
       if not opened then vim.notify('Competitive Companion imported ' .. src) end
     else vim.notify('Competitive Companion imported ' .. src) end
     return status, message

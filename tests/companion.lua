@@ -43,7 +43,8 @@ local function payload(name, size, url)
 end
 local function test()
   put(root .. '/.vscode/settings.json', { '{ "cph-ng.problem.templateFile": "template.cpp" }' })
-  put(root .. '/template.cpp', { '/* ${title} */', 'const char *url = "${url}";', '// ${timeLimit} / ${memoryLimit}' })
+  put(root .. '/template.cpp', { '/* ${title} */', 'const char *url = "${url}";', '// ${timeLimit} / ${memoryLimit}',
+    '  // TODO: solve', '// TODO: another match' })
   vim.cmd('filetype on')
   local config = { roots = { root }, companion = { root = root, port = port } }
   plugin.setup(config)
@@ -51,6 +52,7 @@ local function test()
   assert(api.nvim_buf_get_name(0) == '')
   assert(post(payload('A. First', 1), 19) == 200)
   assert(api.nvim_buf_get_name(0) == root .. '/A_First.cpp')
+  assert(vim.deep_equal(api.nvim_win_get_cursor(0), { 1, 0 }))
   local function panel()
     for _, win in ipairs(api.nvim_tabpage_list_wins(0)) do
       local b = api.nvim_win_get_buf(win)
@@ -68,8 +70,38 @@ local function test()
   assert(vim.fn.readfile(root .. '/A_First.cpp')[2] == 'const char *url = "https://example.test/task";')
   assert(post(payload('A. First', 1, 'https://example.test/changed')) == 200)
   assert(vim.system({ 'gzip', '-dc', first }):wait().stdout == result.stdout)
+  config.companion.cursor_pattern = [[^\s*\zs// TODO]]
+  plugin.setup(config)
+  vim.fn.setreg('/', 'previous search')
+  assert(post(payload('Cursor target')) == 200)
+  assert(api.nvim_buf_get_name(0) == root .. '/Cursor_target.cpp')
+  assert(vim.deep_equal(api.nvim_win_get_cursor(0), { 4, 2 }))
+  assert(vim.fn.getreg('/') == 'previous search')
+
+  put(root .. '/No_match.cpp', { '// existing code', '// keep normal cursor' })
+  api.nvim_create_autocmd('BufWinEnter', {
+    pattern = 'No_match.cpp',
+    once = true,
+    callback = function() api.nvim_win_set_cursor(0, { 2, 3 }) end,
+  })
+  assert(post(payload('No match')) == 200)
+  assert(api.nvim_buf_get_name(0) == root .. '/No_match.cpp')
+  assert(vim.deep_equal(api.nvim_win_get_cursor(0), { 2, 3 }))
+
+  config.companion.cursor_pattern = [[^/\*]]
+  plugin.setup(config)
+  assert(post(payload('First column')) == 200)
+  assert(api.nvim_buf_get_name(0) == root .. '/First_column.cpp')
+  assert(vim.deep_equal(api.nvim_win_get_cursor(0), { 1, 0 }))
+
+  config.companion.cursor_pattern = nil
+  plugin.setup(config)
+  assert(post(payload('Cursor disabled')) == 200)
+  assert(api.nvim_buf_get_name(0) == root .. '/Cursor_disabled.cpp')
+  assert(vim.deep_equal(api.nvim_win_get_cursor(0), { 1, 0 }))
   put(root .. '/Existing.cpp', { '// existing code' })
   assert(post(payload('Existing', 2)) == 200)
+  assert(api.nvim_buf_get_name(0) == root .. '/Cursor_disabled.cpp')
   assert(vim.fn.readfile(root .. '/Existing.cpp')[1] == '// existing code')
   assert(uv.fs_stat(root .. '/.cph-ng/Existing.cpp.bin'))
   assert(uv.fs_unlink(root .. '/Existing.cpp'))
@@ -84,9 +116,9 @@ local function test()
   assert(post(payload('../B */\n#include', 2, 'https://example.test/"escape')) == 200)
   assert(post(payload('C. Third', 2)) == 200)
   assert(post(payload('D. Fourth')) == 200)
-  assert(api.nvim_buf_get_name(0) == root .. '/A_First.cpp' and vim.bo.modified)
+  assert(api.nvim_buf_get_name(0) == root .. '/Cursor_disabled.cpp' and vim.bo.modified)
   local safe = vim.fn.readfile(root .. '/B_include.cpp')
-  assert(#safe == 3 and not safe[1]:find('%*/.+%*/') and safe[2] == 'const char *url = "";')
+  assert(#safe == 5 and not safe[1]:find('%*/.+%*/') and safe[2] == 'const char *url = "";')
   assert(uv.fs_stat(root .. '/C_Third.cpp') and uv.fs_stat(root .. '/D_Fourth.cpp'))
   plugin.setup({ roots = { root } })
   local status, err = post(payload('After shutdown'))

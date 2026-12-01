@@ -5,6 +5,7 @@ local P = 'cph-ng.'
 local defaults = {
   ['languages.cppCompiler'] = 'g++', ['languages.cppCompilerArgs'] = '-O2 -std=c++14 -Wall -DCPH',
   ['languages.cppObjcopy'] = 'objcopy', ['run.compilationTimeout'] = 10000, ['run.timeAddition'] = 1000,
+  ['run.memoryAddition'] = 64,
   ['run.useWrapper'] = false, ['run.useHook'] = false, ['run.unlimitedStack'] = false, ['run.useRunner'] = false,
   ['comparing.oleSize'] = 8, ['comparing.regardPEAsAC'] = false, ['comparing.ignoreError'] = true,
   ['problem.defaultTimeLimit'] = 1000, ['problem.defaultMemoryLimit'] = 512,
@@ -21,7 +22,8 @@ local enums = {
   ['problem.foundMatchTestcaseBehavior'] = { 'always', 'never', 'ask' },
   ['problem.expandBehavior'] = { 'always', 'never', 'failed', 'first', 'firstFailed', 'same' },
 }
-local nonnegative = { ['run.timeAddition'] = true, ['comparing.oleSize'] = true, ['problem.maxInlineDataLength'] = true }
+local nonnegative = { ['run.compilationTimeout'] = true, ['run.timeAddition'] = true, ['run.memoryAddition'] = true,
+  ['comparing.oleSize'] = true, ['problem.maxInlineDataLength'] = true }
 local empty = { ['languages.cppCompilerArgs'] = true, ['problem.templateFile'] = true }
 
 function M.fail(message) error(message, 0) end

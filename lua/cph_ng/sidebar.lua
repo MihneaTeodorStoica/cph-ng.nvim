@@ -3,7 +3,8 @@ local api, null = vim.api, vim.NIL
 local M = {}
 local ns = api.nvim_create_namespace('cph_ng')
 local badges = { AC = 'DiagnosticOk', PE = 'DiagnosticWarn', WA = 'DiagnosticError', OLE = 'DiagnosticError',
-  TLE = 'DiagnosticError', CE = 'DiagnosticError', RE = 'DiagnosticError', RJ = 'DiagnosticInfo',
+  TLE = 'DiagnosticError', MLE = 'DiagnosticError', CE = 'DiagnosticError', RE = 'DiagnosticError',
+  SE = 'DiagnosticError', RJ = 'DiagnosticInfo',
   title = 'Title', muted = 'Comment' }
 local fields = { stdin = 'Input', answer = 'Expected', stdout = 'Actual', stderr = 'Stderr', msg = 'Diagnostic' }
 local order = { 'stdin', 'answer', 'stdout', 'stderr', 'msg' }
@@ -128,7 +129,7 @@ function M.render(tab)
     if ctx.status then message(ctx.status, 'muted') end
     if p then
       local ms, mb = R.limits(ctx.snapshot)
-      line(('%d ms | %d MB (not enforced)'):format(ms, mb), nil, 'muted')
+      line(('%d ms | %d MiB'):format(ms, mb), nil, 'muted')
     end
     line('a Add  i Input  e Expected  d Delete', nil, 'muted')
     line('x Disable  Enter Expand  v View', nil, 'muted')
@@ -144,10 +145,12 @@ function M.render(tab)
       local verdict = exists(result) and result.verdict or nil
       local badge = c.isDisabled and 'Disabled' or verdict or 'Untested'
       local time = exists(result) and result.timeMs or nil
+      local memory = exists(result) and result.memoryMb or nil
       local hidden = vim.tbl_contains(s['sidebar.hiddenStatuses'], badge)
       local label = ('%s %d. Case %d'):format(expanded and '-' or '+', i, i)
       if not hidden then label = label .. '  ' .. badge end
       if not c.isDisabled and s['sidebar.showTimer'] and type(time) == 'number' then label = label .. ('  %.1f ms'):format(time) end
+      if not c.isDisabled and type(memory) == 'number' then label = label .. ('  %.1f MiB'):format(memory) end
       line(label, { id = id }, not hidden and not c.isDisabled and verdict or nil)
       if expanded then
         for _, key in ipairs(order) do

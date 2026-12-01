@@ -39,7 +39,7 @@ end
 function M.prepare(snapshot, index)
   local p, s = snapshot.problem, snapshot.settings
   if jobs[snapshot.src] then S.fail('A run is already active for this source') end
-  if s['run.useRunner'] then S.fail('CPH-NG external runner (run.useRunner) is not supported') end
+  if s['run.useRunner'] and s['run.useWrapper'] then S.fail('Cannot use both run.useRunner and run.useWrapper') end
   for _, key in ipairs({ 'checker', 'interactor' }) do
     if p[key] ~= nil and p[key] ~= null then S.fail('CPH-NG ' .. key .. ' problems are not supported') end
   end
@@ -62,8 +62,9 @@ function M.prepare(snapshot, index)
   tool('gzip', cwd)
   local flags = M.args(chosen(p.overrides.compilerArgs, s['languages.cppCompilerArgs']))
   local objcopy = s['run.useWrapper'] and tool(s['languages.cppObjcopy'], cwd) or nil
+  local limit, memory = M.limits(snapshot)
   return { src = snapshot.src, settings = s, cwd = cwd, tests = tests, compiler = compiler, flags = flags,
-    objcopy = objcopy, limit = M.limits(snapshot), results = {} }
+    objcopy = objcopy, limit = limit, memory = memory, results = {} }
 end
 
 local function whitespace(cp)
@@ -179,15 +180,17 @@ local function spawn(job, argv, input, ms, cap, hard_cap, done)
       if data ~= '' then len = len + #data; chunks[#chunks + 1] = data end
     end
   end
+  local start = uv.hrtime()
   local started, proc = pcall(vim.system, argv, { cwd = job.cwd, stdin = input,
     detach = true, stdout = capture(out), stderr = capture(err) }, function(status)
+    local elapsed = (uv.hrtime() - start) / 1e6
+    close_timer(job)
+    if input == nil then kill(job) end -- The case supervisor handles its own group cleanup.
     vim.schedule(function()
       if jobs[job.src] ~= job then return end
-      close_timer(job)
-      kill(job) -- also clean up any surviving process-group members
       job.process = nil
       done({ code = status.code, signal = status.signal, stdout = table.concat(out), stderr = table.concat(err),
-        truncated = truncated, timed = timed, error = io_error })
+        truncated = truncated, timed = timed, error = io_error, elapsed = elapsed })
     end)
   end)
   if not started then
@@ -195,8 +198,10 @@ local function spawn(job, argv, input, ms, cap, hard_cap, done)
     return
   end
   job.process = proc
-  job.timer = assert(uv.new_timer())
-  job.timer:start(ms, 0, function() timed = true; kill(job) end)
+  if ms > 0 then
+    job.timer = assert(uv.new_timer())
+    job.timer:start(ms, 0, function() timed = true; kill(job) end)
+  end
 end
 local function argv(...)
   local out = {}
@@ -207,23 +212,26 @@ local function argv(...)
 end
 local function steps(job)
   local exe, c, f = job.dir .. '/solution', job.compiler, job.flags
-  if not job.objcopy then return { argv(c, job.src, f, '-o', exe) } end
+  local stage = { argv(c, S.plugin .. '/native/runner.cpp', '-std=c++14', '-O2', '-o', job.dir .. '/runner') }
+  if not job.objcopy then
+    stage[#stage + 1] = argv(c, job.src, f, '-o', exe)
+    return stage
+  end
   local object, wrapper, io = job.dir .. '/solution.o', job.dir .. '/wrapper.o', job.dir .. '/stdio.o'
-  local stage = { argv(c, job.src, f, '-c', '-o', object), { job.objcopy, '--redefine-sym', 'main=cph_ng_solution_main', object },
-    argv(c, S.plugin .. '/native/wrapper.cpp', '-std=c++14', '-O2', '-c', '-o', wrapper) }
-  local objects, wrap = { object, wrapper }, {}
+  stage[#stage + 1] = argv(c, job.src, f, '-c', '-o', object)
+  stage[#stage + 1] = { job.objcopy, '--redefine-sym', 'main=cph_ng_solution_main', object }
+  stage[#stage + 1] = argv(c, S.plugin .. '/native/wrapper.cpp', '-std=c++14', '-O2', '-c', '-o', wrapper)
+  local objects, hook_flags = { object, wrapper }, {}
   if job.settings['run.useHook'] then
     stage[#stage + 1] = argv(c, S.plugin .. '/native/stdio.cpp', '-std=c++14', '-O2', '-c', '-o', io)
     objects[#objects + 1] = io
-    for _, symbol in ipairs({ 'fopen', 'freopen', 'open', 'fopen64', 'freopen64', 'open64' }) do
-      wrap[#wrap + 1] = '-Wl,--wrap=' .. symbol
-    end
+    hook_flags = { '-rdynamic', '-ldl' }
   end
-  stage[#stage + 1] = argv(c, objects, f, wrap, '-o', exe)
+  stage[#stage + 1] = argv(c, objects, f, hook_flags, '-o', exe)
   return stage
 end
-local function result(verdict, time, stdout, stderr, msg)
-  return { verdict = verdict, timeMs = time or null, memoryMb = null, stdout = stdout and { data = stdout } or null,
+local function result(verdict, time, memory, stdout, stderr, msg)
+  return { verdict = verdict, timeMs = time or null, memoryMb = memory or null, stdout = stdout and { data = stdout } or null,
     stderr = stderr and { data = stderr } or null, msg = msg or null }
 end
 local function finish(job)
@@ -232,29 +240,51 @@ local function finish(job)
   vim.fn.delete(job.dir, 'rf')
   job.finish(job.results, job.stopped)
 end
+local function report_text(path)
+  local ok, text = pcall(S.read, path, true, 256)
+  return ok and text or ''
+end
+local function measurements(path)
+  local reason, wall, cpu, memory, code, signal =
+    report_text(path):match('^([TM%-]) (%d+%.%d+) (%d+%.%d+) (%d+%.%d+) (%d+) (%d+)\n$')
+  if reason then return reason, tonumber(wall), tonumber(cpu), tonumber(memory), tonumber(code), tonumber(signal) end
+end
+
 local function run_case(job, index)
   local test = job.tests[index]
   if not test or job.stopped then finish(job); return end
   job.progress('Running case ' .. index .. '/' .. #job.tests)
-  local report, start = job.dir .. '/time-' .. index, uv.hrtime()
-  local command = { job.dir .. '/solution' }
-  if job.objcopy then vim.list_extend(command, { report, job.settings['run.unlimitedStack'] and '1' or '0' }) end
-  spawn(job, command, test.input, job.limit + job.settings['run.timeAddition'], output_cap, true, function(r)
-    local time = (uv.hrtime() - start) / 1e6
-    if job.objcopy then
-      local ok, raw = pcall(S.read, report, true)
-      local measured = ok and raw and tonumber(raw)
-      if measured and measured >= 0 and measured < math.huge then time = measured end
-    end
+  local s = job.settings
+  local report = job.dir .. '/run-' .. index
+  local hard_ms = job.limit + s['run.timeAddition']
+  local stack = s['run.unlimitedStack'] and (job.objcopy or s['run.useRunner'])
+  local command = { job.dir .. '/runner', report, tostring(hard_ms), tostring(job.memory + s['run.memoryAddition']),
+    stack and '1' or '0', job.dir .. '/solution' }
+  local wrapper_report
+  if job.objcopy then
+    wrapper_report = job.dir .. '/time-' .. index
+    command[#command + 1] = wrapper_report
+  end
+  -- The supervisor enforces the deadline; the outer timer only backs up a stuck supervisor.
+  spawn(job, command, test.input, hard_ms + 1000, output_cap, true, function(r)
+    local reason, wall, cpu, memory, code, signal = measurements(report)
+    local time = s['run.useRunner'] and cpu or wall
+    if wrapper_report then time = tonumber(report_text(wrapper_report):match('^(%d+%.%d+)\n$')) or time end
+    time = time or r.elapsed
     local verdict, msg
     if job.stopped then verdict, msg = 'RJ', 'Stopped'
     elseif r.truncated then verdict, msg = 'OLE', 'Output truncated at the combined 8 MiB capture limit'
-    elseif r.timed or time > job.limit then verdict, msg = 'TLE', r.timed and 'Hard deadline exceeded' or nil
-    elseif r.error or r.code ~= 0 or r.signal ~= 0 then
-      verdict, msg = 'RE', r.error or ('Exit status %s, signal %s'):format(r.code, r.signal)
-    elseif not job.settings['comparing.ignoreError'] and has_text(r.stderr) then verdict, msg = 'RE', 'Non-whitespace stderr'
-    else verdict = M.compare(r.stdout, test.expected, job.settings) end
-    job.results[test.id] = result(verdict, time, r.stdout, r.stderr, msg)
+    elseif r.timed or reason == 'T' then verdict, msg = 'TLE', 'Hard deadline exceeded'
+    elseif reason == 'M' then verdict, msg = 'MLE', 'Hard memory limit exceeded'
+    elseif not reason or r.error then verdict, msg = 'SE', r.error or 'CPH-NG runner did not report a result'
+    elseif time > job.limit then verdict = 'TLE'
+    elseif s['run.useRunner'] and wall > job.limit then
+      verdict, msg = 'TLE', ('Wall time %.1f ms exceeded %d ms'):format(wall, job.limit)
+    elseif memory > job.memory then verdict = 'MLE'
+    elseif code ~= 0 or signal ~= 0 then verdict, msg = 'RE', ('Exit status %s, signal %s'):format(code, signal)
+    elseif not s['comparing.ignoreError'] and has_text(r.stderr) then verdict, msg = 'RE', 'Non-whitespace stderr'
+    else verdict = M.compare(r.stdout, test.expected, s) end
+    job.results[test.id] = result(verdict, time, memory, r.stdout, r.stderr, msg)
     run_case(job, index + 1)
   end)
 end
@@ -266,9 +296,9 @@ local function compile(job, pipeline, index)
       local msg = job.stopped and 'Stopped' or r.timed and 'Compilation timed out' or r.error or 'Compilation failed'
       if r.truncated then msg = msg .. ' (diagnostics truncated at 256 KiB)' end
       if job.stopped then
-        job.results[job.tests[1].id] = result('RJ', nil, r.stdout, r.stderr, msg)
+        job.results[job.tests[1].id] = result('RJ', nil, nil, r.stdout, r.stderr, msg)
       else
-        for _, test in ipairs(job.tests) do job.results[test.id] = result('CE', nil, r.stdout, r.stderr, msg) end
+        for _, test in ipairs(job.tests) do job.results[test.id] = result('CE', nil, nil, r.stdout, r.stderr, msg) end
       end
       finish(job)
     else compile(job, pipeline, index + 1) end

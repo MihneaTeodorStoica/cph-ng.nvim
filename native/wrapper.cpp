@@ -1,31 +1,20 @@
 #include <chrono>
 #include <cerrno>
 #include <cstdio>
-#include <cstring>
+#include <cstdlib>
 #include <fcntl.h>
-#include <sys/resource.h>
 #include <unistd.h>
 
 extern "C" int cph_ng_solution_main(int, char **);
 
-int main(int argc, char **argv) {
-  if (argc != 3) return 125;
-  if (argv[2][0] == '1') {
-    rlimit limit{};
-    if (getrlimit(RLIMIT_STACK, &limit) != 0) {
-      std::perror("CPH-NG getrlimit(RLIMIT_STACK)");
-      return 125;
-    }
-    limit.rlim_cur = limit.rlim_max;
-    if (setrlimit(RLIMIT_STACK, &limit) != 0) {
-      std::perror("CPH-NG setrlimit(RLIMIT_STACK)");
-      return 125;
-    }
-  }
-  const char *report = argv[1];
-  char *solution_argv[] = {argv[0], nullptr};
-  const auto start = std::chrono::steady_clock::now();
-  const int status = cph_ng_solution_main(1, solution_argv);
+namespace {
+const char *report_path = nullptr;
+std::chrono::steady_clock::time_point start;
+
+void report_time() {
+  const char *report = report_path;
+  if (!report) return;
+  report_path = nullptr;
   const auto elapsed = std::chrono::steady_clock::now() - start;
   const double ms = std::chrono::duration<double, std::milli>(elapsed).count();
   char value[64];
@@ -43,5 +32,16 @@ int main(int argc, char **argv) {
     }
     close(fd);
   }
+}
+} // namespace
+
+int main(int argc, char **argv) {
+  if (argc != 2) return 125;
+  report_path = argv[1];
+  if (std::atexit(report_time) != 0) return 125;
+  char *solution_argv[] = {argv[0], nullptr};
+  start = std::chrono::steady_clock::now();
+  const int status = cph_ng_solution_main(1, solution_argv);
+  report_time();
   return status;
 }

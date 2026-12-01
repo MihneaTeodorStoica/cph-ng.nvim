@@ -1,5 +1,6 @@
 #include <cerrno>
 #include <cstdio>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -26,36 +27,38 @@ FILE *input_output(const char *mode) {
 }
 
 using Reopen = FILE *(*)(const char *, const char *, FILE *);
-FILE *redirect(const char *name, const char *mode, FILE *stream, Reopen reopen) {
-  if (!name) return reopen(name, mode, stream);
-  const int target = descriptor(mode);
-  if (target < 0) return nullptr;
-  if ((stream == stdin && target == STDIN_FILENO && fileno(stream) == target)
-      || (stream == stdout && target == STDOUT_FILENO && fileno(stream) == target)) {
-    clearerr(stream);
-    return stream;
+FILE *redirect(const char *name, const char *mode, FILE *stream, const char *symbol) {
+  if (name) {
+    const int target = descriptor(mode);
+    if (target < 0) return nullptr;
+    if ((stream == stdin && target == STDIN_FILENO && fileno(stream) == target)
+        || (stream == stdout && target == STDOUT_FILENO && fileno(stream) == target)) {
+      clearerr(stream);
+      return stream;
+    }
+    name = target == STDIN_FILENO ? "/proc/self/fd/0" : "/proc/self/fd/1";
+    mode = target == STDIN_FILENO ? "r" : "w";
   }
-  return reopen(target == STDIN_FILENO ? "/proc/self/fd/0" : "/proc/self/fd/1",
-                target == STDIN_FILENO ? "r" : "w", stream);
+  const auto reopen = reinterpret_cast<Reopen>(dlsym(RTLD_NEXT, symbol));
+  if (!reopen) { errno = ENOSYS; return nullptr; }
+  return reopen(name, mode, stream);
 }
 
 int open_io(int flags) {
-  return duplicate((flags & O_ACCMODE) == O_RDONLY ? STDIN_FILENO : STDOUT_FILENO,
-                   (flags & O_CLOEXEC) != 0);
+  const bool reads = (flags & O_ACCMODE) == O_RDONLY && !(flags & O_APPEND);
+  return duplicate(reads ? STDIN_FILENO : STDOUT_FILENO, (flags & O_CLOEXEC) != 0);
 }
 } // namespace
 
 extern "C" {
-FILE *__real_freopen(const char *, const char *, FILE *);
-FILE *__real_freopen64(const char *, const char *, FILE *);
-FILE *__wrap_fopen(const char *, const char *mode) { return input_output(mode); }
-FILE *__wrap_fopen64(const char *, const char *mode) { return input_output(mode); }
-FILE *__wrap_freopen(const char *name, const char *mode, FILE *stream) {
-  return redirect(name, mode, stream, __real_freopen);
+FILE *fopen(const char *, const char *mode) { return input_output(mode); }
+FILE *fopen64(const char *, const char *mode) { return input_output(mode); }
+FILE *freopen(const char *name, const char *mode, FILE *stream) {
+  return redirect(name, mode, stream, "freopen");
 }
-FILE *__wrap_freopen64(const char *name, const char *mode, FILE *stream) {
-  return redirect(name, mode, stream, __real_freopen64);
+FILE *freopen64(const char *name, const char *mode, FILE *stream) {
+  return redirect(name, mode, stream, "freopen64");
 }
-int __wrap_open(const char *, int flags, ...) { return open_io(flags); }
-int __wrap_open64(const char *, int flags, ...) { return open_io(flags); }
+int open(const char *, int flags, ...) { return open_io(flags); }
+int open64(const char *, int flags, ...) { return open_io(flags); }
 }

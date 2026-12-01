@@ -97,7 +97,6 @@ local function verdicts(relative, expected)
   for i, name in ipairs(expected) do
     local r = p.testcases[p.testcaseOrder[i]].result
     eq(r == N and '-' or r.verdict, name)
-    if r ~= N then eq(r.memoryMb, N) end
   end
   return p
 end
@@ -210,7 +209,8 @@ int main() {
     { '4\n', '71\n' }, { '5\n', '' }, { '5\n', '', true } }, { timeLimitMs = 70, memoryLimitMb = 128 })
   edit(rel)
   ws([[{"cph-ng.languages.cppCompiler":"g++", "cph-ng.languages.cppCompilerArgs":"-O2 -std=gnu++23 '-DNAME=\"A B\"'", "cph-ng.comparing.ignoreError":false, "cph-ng.run.timeAddition":20, "cph-ng.comparing.regardPEAsAC":false}]])
-  local cur = run(rel, { 'PE', 'RE', 'AC', 'OLE', 'WA', 'TLE', '-' }); includes(lines(), '128 MB (not enforced)')
+  local cur = run(rel, { 'PE', 'RE', 'AC', 'OLE', 'WA', 'TLE', '-' }); includes(lines(), '128 MiB')
+  assert(cur.testcases[c1].result.memoryMb > 0)
   local changed = read(root .. '/.vscode/settings.json'):gsub('"cph%-ng.comparing.regardPEAsAC":false', '"cph-ng.comparing.regardPEAsAC":true')
   put(root .. '/.vscode/settings.json', changed) -- change must take without :CphReload
   run(rel, { 'AC', 'RE', 'AC', 'OLE', 'WA', 'TLE', '-' }, 1)
@@ -240,13 +240,17 @@ int main() { static char buf[65536] = {}; for (;;) if (!fwrite(buf, 1, sizeof bu
   includes(cap.msg, '8 MiB'); eq(uv.fs_stat(cap.stdout.path).size, 8 * 1024 * 1024)
 
   local hook = [[#include <cstdio>
+#include <fstream>
 #include <sys/resource.h>
 int main() {
   rlimit stack{};
   if(getrlimit(RLIMIT_STACK, &stack) || stack.rlim_cur != stack.rlim_max) return 9;
   if(!freopen("missing.in","r",stdin) || !freopen("named.out","w",stdout)) return 8;
   int a,b; if(scanf("%d%d",&a,&b)!=2) return 7;
-  printf("%d\n",a+b);
+  std::ofstream out("another.out");
+  if (!out) return 6;
+  out << a+b << '\n';
+  return 0;
 }
 ]]
   local stack_before = read('/proc/self/limits'):match('Max stack size[^\n]+')
@@ -255,7 +259,77 @@ int main() {
   ws([[{"cph-ng.languages.cppCompiler":"g++","cph-ng.run.useWrapper":true,"cph-ng.run.useHook":true,"cph-ng.run.unlimitedStack":true}]])
   run('hook.cpp', { 'AC' }); eq(read('/proc/self/limits'):match('Max stack size[^\n]+'), stack_before)
   assert(not uv.fs_stat(root .. '/named.out') and not uv.fs_stat(root .. '/missing.in'))
+  assert(not uv.fs_stat(root .. '/another.out'))
   assert(stack_before:match('Max stack size%s+%d+%s+unlimited'), stack_before)
+
+  local bounds = [[#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+int main(int argc, char **) {
+  if (argc != 1) return 7;
+  const int option = getchar();
+  if (option == 's') {
+    usleep(210000);
+    puts("finished");
+    return 0;
+  }
+  if (option == 't') { for (;;) pause(); }
+  if (option == 'c') {
+    rlimit stack{};
+    if (getrlimit(RLIMIT_STACK, &stack) || stack.rlim_cur != stack.rlim_max) return 8;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+    while (std::chrono::steady_clock::now() < end) {}
+    std::exit(0);
+  }
+  if (option == 'd') {
+    const auto pid = fork();
+    if (pid < 0) return 9;
+    if (!pid) for (;;) pause(); // Keeps the output pipes open after the solution returns.
+    return 0;
+  }
+  const int mib = option == 'a' ? 8 : option == 'm' ? 32 : 72;
+  const size_t size = mib * 1024 * 1024;
+  void *p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (p == MAP_FAILED) return 4;
+  auto mem = static_cast<volatile char *>(p);
+  for (size_t i = 0; i < size; i += 4096) mem[i] = 1;
+  if (option == 'h') { for (;;) pause(); }
+  if (munmap(p, size)) return 5; // Final RSS is small; the verdict must use peak RSS.
+  puts("finished");
+}
+]]
+  fixture('bounds.cpp', bounds, '0.7.13', { { 'a', 'finished\n' }, { 's', 'finished\n' }, { 't', '' },
+    { 'm', 'finished\n' }, { 'h', '' }, { 'd', '' } }, { compiler = 'g++', timeLimitMs = 150, memoryLimitMb = 24 })
+  edit('bounds.cpp')
+  ws([[{"cph-ng.run.compilationTimeout":0,"cph-ng.run.timeAddition":250,"cph-ng.run.memoryAddition":24}]])
+  local judged = run('bounds.cpp', { 'AC', 'TLE', 'TLE', 'MLE', 'MLE', 'AC' })
+  local function judged_case(p, i) return p.testcases[p.testcaseOrder[i]].result end
+  local accepted, grace_time, hard_time = judged_case(judged, 1), judged_case(judged, 2), judged_case(judged, 3)
+  assert(accepted.memoryMb >= 8 and accepted.memoryMb < 24)
+  assert(grace_time.timeMs >= 210 and grace_time.timeMs < 400 and grace_time.msg == N)
+  eq(grace_time.stdout.data, 'finished\n')
+  assert(hard_time.timeMs >= 395 and hard_time.timeMs < 750); includes(hard_time.msg, 'Hard deadline')
+  local grace_memory, hard_memory = judged_case(judged, 4), judged_case(judged, 5)
+  assert(grace_memory.memoryMb >= 32 and grace_memory.memoryMb < 48 and grace_memory.msg == N)
+  eq(grace_memory.stdout.data, 'finished\n')
+  assert(hard_memory.memoryMb > 48 and hard_memory.timeMs < 300); includes(hard_memory.msg, 'Hard memory')
+  includes(lines(), 'MLE'); includes(lines(), ('%.1f MiB'):format(hard_memory.memoryMb))
+
+  fixture('cpu.cpp', bounds, '0.7.13', { { 's', 'finished\n' }, { 'c', '' } }, { compiler = 'g++', timeLimitMs = 150 })
+  edit('cpu.cpp')
+  ws([[{"cph-ng.run.useRunner":true,"cph-ng.run.unlimitedStack":true,"cph-ng.run.timeAddition":250}]])
+  judged = run('cpu.cpp', { 'TLE', 'AC' })
+  assert(judged_case(judged, 1).timeMs < 150 and judged_case(judged, 2).timeMs > 0)
+  includes(judged_case(judged, 1).msg, 'Wall time')
+  eq(judged_case(judged, 1).stdout.data, 'finished\n')
+  ws([[{"cph-ng.run.useWrapper":true,"cph-ng.run.unlimitedStack":true}]])
+  judged = run('cpu.cpp', { 'TLE', 'AC' }, 2)
+  assert(judged_case(judged, 2).timeMs >= 25)
+  ws([[{"cph-ng.run.useRunner":true,"cph-ng.run.useWrapper":true}]])
+  vim.cmd.CphRun(); notice('Cannot use both run.useRunner and run.useWrapper')
 
   fixture('slow.cpp', [[#include <cstdio>
 #include <unistd.h>
